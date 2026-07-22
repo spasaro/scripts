@@ -1,0 +1,993 @@
+#!/usr/bin/env python3
+"""
+claude-sdet — SDET skill launcher for Claude Code
+
+Usage:
+    claude-sdet                  → interactive selector (auto-discovers all skills)
+    claude-sdet <label>          → launch skill directly
+    claude-sdet --list           → list all discovered skills and exit
+"""
+
+import curses
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+# ─── Paths ────────────────────────────────────────────────────────────────────
+
+HOME              = Path.home()
+PLUGINS_CACHE     = HOME / ".claude/plugins/cache"
+MARKETPLACES_DIR  = HOME / ".claude/plugins/marketplaces"
+LOCAL_COMMANDS    = HOME / ".claude/commands"
+LOCAL_SKILLS      = HOME / ".claude/skills"
+
+# ─── Context overrides ────────────────────────────────────────────────────────
+# Enriches auto-discovered skills with input prompts.
+# Key = full cmd (e.g. "tc-qa:heal" or "git-flow").
+# type: "single" → one-line TUI input | "editor" → opens $EDITOR
+
+CONTEXT_OVERRIDES = {
+    # tc-qa marketplace plugin
+    "tc-qa:heal":                   {"type": "single", "prompt": "Spec file path to heal"},
+    "tc-qa:new-test-by-navigation": {"type": "single", "prompt": "Page URL to navigate"},
+    "tc-qa:new-test-by-context":    {"type": "single", "prompt": "Feature name (kebab-case, e.g. account-holds)", "optional": True},
+    "tc-qa:lint-fix":               {"type": "single", "prompt": "File path (blank = git-changed files)", "optional": True},
+    "tc-qa:review-legacy":          {"type": "single", "prompt": "File or folder path to review", "optional": True},
+    "tc-qa:title-spec":             {"type": "single", "prompt": "Spec file or feature area", "optional": True},
+    "tc-qa:new-factory-user":       {"type": "single", "prompt": "Feature or capability the user needs", "optional": True},
+    "tc-qa:jira-e2e-automate":     {"type": "single", "prompt": "Jira ticket ID (e.g. QAE2ETC-1234)"},
+    # local commands
+    "git-flow":                     {"type": "single", "prompt": "Jira ticket (e.g. QAE2ETC-1883)", "optional": True},
+    "pr-description":               {"type": "single", "prompt": "Jira ticket URL"},
+    "review-pr":                    {"type": "single", "prompt": "PR number or URL", "optional": True},
+    "tempo-mes":                    {"type": "single", "prompt": "Epic/issue key (e.g. QAE2ETC-1275)"},
+    "linkear-sprint":               {"type": "single", "prompt": "Issue key(s) to link to sprint"},
+    "crear-issue":                  {"type": "single", "prompt": "Brief description of the issue", "optional": True},
+    "qa-assign":                    {"type": "single", "prompt": "Proyecto Jira (default: AX)", "optional": True},
+    "verify":                       {"type": "single", "prompt": "Spec path or intent (blank = auto-detect from git)", "optional": True},
+    "manual-test":                  {"type": "single", "prompt": "Jira ticket ID [+ nova-id] (e.g. QAE2ETC-1234 nova-445)", "optional": True},
+    # superpowers marketplace plugin
+    "superpowers:writing-plans":    {"type": "single", "prompt": "Feature or task to plan (optional)", "optional": True},
+}
+
+# Plugin display icons (fallback: 🔌)
+PLUGIN_ICONS = {
+    "tc-qa":          "⚡",
+    "claude-mem":     "🧠",
+    "superpowers":    "🦸",
+    "ui-ux-pro-max":  "🎨",
+    "ecc":            "🔥",
+}
+
+# Short English descriptions — override verbose or non-English auto-discovered ones
+DESCRIPTION_OVERRIDES = {
+    # tc-qa
+    "tc-qa:heal":                        "Heal failing Playwright tests",
+    "tc-qa:lint-fix":                    "Fix ESLint / TS errors in E2E files",
+    "tc-qa:list-coverage":               "Report E2E coverage by app and spec",
+    "tc-qa:new-factory-user":            "Create a new factory user type",
+    "tc-qa:new-test-by-context":         "Generate E2E test from DOM fragment",
+    "tc-qa:new-test-by-navigation":      "Generate E2E test from live page",
+    "tc-qa:review-legacy":               "Audit spec/e2e/ against conventions",
+    "tc-qa:review-test":                 "Review E2E git diff against conventions",
+    "tc-qa:title-spec":                  "Propose test titles from screenshots",
+    "tc-qa:jira-e2e-automate":           "Automate E2E from a Jira ticket",
+    "tc-qa:update-docs":                 "Sync PLAYWRIGHT.md with codebase",
+    # superpowers
+    "superpowers:brainstorming":                  "Brainstorm before any creative work",
+    "superpowers:dispatching-parallel-agents":    "Fan out 2+ independent tasks in parallel",
+    "superpowers:executing-plans":                "Execute a written plan with checkpoints",
+    "superpowers:finishing-a-development-branch": "Wrap up a branch before merging",
+    "superpowers:receiving-code-review":          "Process reviewer feedback with rigor",
+    "superpowers:requesting-code-review":         "Dispatch a focused code review subagent",
+    "superpowers:subagent-driven-development":    "Run parallel subagents in current session",
+    "superpowers:systematic-debugging":           "Debug any failure before proposing fixes",
+    "superpowers:test-driven-development":        "Write tests before implementation code",
+    "superpowers:using-git-worktrees":            "Isolate feature work in a git worktree",
+    "superpowers:using-superpowers":              "Learn how to find and use skills",
+    "superpowers:verification-before-completion": "Verify work is done before claiming",
+    "superpowers:writing-plans":                  "Write a plan before touching code",
+    "superpowers:writing-skills":                 "Create or edit plugin skills",
+    # ui-ux-pro-max
+    "ui-ux-pro-max": "67 UI styles · 161 palettes · 57 fonts · 99 UX rules",
+    # claude-mem (kept skills only — the rest are in HIDDEN_SKILLS)
+    "claude-mem:babysit":       "Watch a PR until it's ready to merge",
+    "claude-mem:design-is":     "Audit design against Dieter Rams' principles",
+    "claude-mem:do":            "Execute a phased plan with subagents",
+    "claude-mem:how-it-works":  "How claude-mem captures and injects memory",
+    "claude-mem:learn-codebase":"Prime an unfamiliar codebase by full read",
+    "claude-mem:make-plan":     "Plan a feature or task with phases",
+    "claude-mem:mem-search":    "Search past work across sessions",
+    "claude-mem:smart-explore": "Token-efficient AST code structure search",
+    # ecc (only the SDET-relevant subset — others filtered via VISIBLE_ONLY)
+    "ecc:tdd-workflow":                 "Write tests first — TDD with 80%+ coverage",
+    "ecc:e2e-testing":                  "Playwright POM, CI config, flaky test fixes",
+    "ecc:react-testing":                "React Testing Library, Vitest/Jest components",
+    "ecc:security-review":              "Auth, input, secrets, API endpoint checklist",
+    "ecc:accessibility":                "WCAG audit and inclusive UI implementation",
+    "ecc:search-first":                 "Research before coding — find tools first",
+    "ecc:codebase-onboarding":          "Structured onboarding map for new codebase",
+    "ecc:documentation-lookup":         "Live docs via Context7 instead of LLM memory",
+    "ecc:code-tour":                    "Create CodeTour step-by-step walkthroughs",
+    "ecc:ai-regression-testing":        "Regression strategy for AI-assisted dev",
+    "ecc:api-design":                   "REST naming, status codes, versioning patterns",
+    "ecc:architecture-decision-records":"Capture arch decisions made during sessions",
+    # local (Spanish → English)
+    "crear-issue":      "Create a Bug or Sub-task in Jira",
+    "qa-assign":        "Assign QA tickets with balanced rotation",
+    "git-flow":         "Branch, commit, push and open PR",
+    "linkear-sprint":   "Link issues to a sprint",
+    "playwright-setup": "Scaffold a Playwright E2E framework",
+    "pr-description":   "Generate PR description from Jira + diff",
+    "review-pr":        "Review PR E2E changes against conventions",
+    "rollover-sprint":  "Move incomplete sprint tasks to next sprint",
+    "sprint-podium":    "Animated HTML sprint leaderboard",
+    "sprint-ranking":   "Top 3 assignees by story points",
+    "tempo-mes":        "Log monthly hours in Tempo / Jira",
+    "verify":           "Verify spec or intent vs real browser · auto-heal on locator fail",
+    "manual-test":      "Manually test a Jira ticket on a NOVA · video per case",
+}
+
+# Marketplace plugins to skip entirely — skills served via LOCAL symlink instead
+HIDDEN_PLUGINS = {"ui-ux-pro-max"}
+
+# Individual skills to hide — less relevant for daily SDET work
+HIDDEN_SKILLS = {
+    "claude-mem:claude-code-plugin-release",  # version-bump under its real SKILL.md name
+    "claude-mem:knowledge-agent",
+    "claude-mem:oh-my-issues",
+    "claude-mem:pathfinder",
+    "claude-mem:timeline-report",
+    "claude-mem:version-bump",
+    "claude-mem:weekly-digests",
+    "claude-mem:wowerpoint",
+}
+
+# Per-plugin skill whitelists — if a plugin is listed here, ONLY these skills are shown
+VISIBLE_ONLY = {
+    "ecc": {
+        "tdd-workflow",
+        "e2e-testing",
+        "react-testing",
+        "security-review",
+        "accessibility",
+        "search-first",
+        "codebase-onboarding",
+        "documentation-lookup",
+        "code-tour",
+        "ai-regression-testing",
+        "api-design",
+        "architecture-decision-records",
+    }
+}
+
+# ─── Discovery helpers ────────────────────────────────────────────────────────
+
+def parse_version(v):
+    try:
+        return tuple(int(x) for x in v.split("."))
+    except Exception:
+        return (0,)
+
+
+def truncate_desc(desc, max_len=55):
+    """Truncate at word boundary to avoid mid-word cuts."""
+    if len(desc) <= max_len:
+        return desc
+    cut = desc[:max_len].rsplit(None, 1)[0]
+    return cut + "…"
+
+
+def enrich(skill):
+    """Attach context metadata. Returns None if the skill should be hidden."""
+    cmd = skill["cmd"]
+    if cmd in HIDDEN_SKILLS:
+        return None
+    # Per-plugin whitelist: if plugin is in VISIBLE_ONLY, reject skills not in the set
+    if ":" in cmd:
+        plugin_name, skill_name = cmd.split(":", 1)
+        if plugin_name in VISIBLE_ONLY and skill_name not in VISIBLE_ONLY[plugin_name]:
+            return None
+    if cmd in CONTEXT_OVERRIDES:
+        skill["context"] = CONTEXT_OVERRIDES[cmd]
+    elif skill.get("_arg_hint"):
+        skill["context"] = {"type": "single", "prompt": skill["_arg_hint"], "optional": True}
+    else:
+        skill["context"] = None
+    if cmd in DESCRIPTION_OVERRIDES:
+        skill["desc"] = DESCRIPTION_OVERRIDES[cmd]
+    skill.pop("_arg_hint", None)
+    return skill
+
+
+def enrich_full(skill):
+    """Like enrich() but bypasses HIDDEN_SKILLS and VISIBLE_ONLY — for 'more' drill-down."""
+    cmd = skill["cmd"]
+    if cmd in CONTEXT_OVERRIDES:
+        skill["context"] = CONTEXT_OVERRIDES[cmd]
+    elif skill.get("_arg_hint"):
+        skill["context"] = {"type": "single", "prompt": skill["_arg_hint"], "optional": True}
+    else:
+        skill["context"] = None
+    if cmd in DESCRIPTION_OVERRIDES:
+        skill["desc"] = DESCRIPTION_OVERRIDES[cmd]
+    skill.pop("_arg_hint", None)
+    return skill
+
+
+def parse_skill_md_frontmatter(text, fallback_name):
+    """Parse YAML frontmatter from SKILL.md → (name, description)."""
+    m = re.search(r"^---\s*\n(.*?)\n---", text, re.DOTALL)
+    if not m:
+        return fallback_name, ""
+    front = m.group(1)
+    name = re.search(r"^name:\s*(.+)$", front, re.MULTILINE)
+    desc = re.search(r"^description:\s*(.+)$", front, re.MULTILINE)
+    return (
+        (name.group(1).strip() if name else fallback_name),
+        (desc.group(1).strip() if desc else ""),
+    )
+
+
+def _skills_from_dir(skills_dir, plugin_name):
+    """Scan a skills dir → (filtered_skills, all_skills).
+    filtered respects HIDDEN_SKILLS/VISIBLE_ONLY; all_skills bypasses filters (for 'more')."""
+    filtered, full = [], []
+    for skill_dir in sorted(skills_dir.iterdir()):
+        if not skill_dir.is_dir():
+            continue
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.exists():
+            continue
+        name, desc = parse_skill_md_frontmatter(skill_md.read_text(), skill_dir.name)
+        desc_t = truncate_desc(desc)
+        ef = enrich(     {"cmd": f"{plugin_name}:{name}", "label": name, "desc": desc_t, "_arg_hint": ""})
+        ea = enrich_full({"cmd": f"{plugin_name}:{name}", "label": name, "desc": desc_t, "_arg_hint": ""})
+        if ef:
+            filtered.append(ef)
+        if ea:
+            full.append(ea)
+    return filtered, full
+
+
+def _local_skills_from_dir(skills_dir):
+    """Scan ~/.claude/skills/<name>/SKILL.md — unlike marketplace plugins, these
+    are invoked bare as /<name>, so cmd has no plugin prefix."""
+    out = []
+    if not skills_dir.exists():
+        return out
+    for skill_dir in sorted(skills_dir.iterdir()):
+        if not skill_dir.is_dir():
+            continue
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.exists():
+            continue
+        name, desc = parse_skill_md_frontmatter(skill_md.read_text(), skill_dir.name)
+        enriched = enrich({
+            "cmd":       name,
+            "label":     name,
+            "desc":      truncate_desc(desc),
+            "_arg_hint": "",
+        })
+        if enriched:
+            out.append(enriched)
+    return out
+
+
+def parse_command_md(text, filename_stem):
+    """Parse ~/.claude/commands/*.md → (cmd_name, description)."""
+    lines = text.splitlines()
+    cmd = filename_stem
+    desc = ""
+    for line in lines:
+        line = line.strip()
+        if line.startswith("# /"):
+            cmd = line[3:].strip()
+        elif line and not line.startswith("#") and not line.startswith("---") and not desc:
+            desc = line
+    return cmd, desc
+
+
+def discover_marketplace():
+    """Scan ~/.claude/plugins/cache for installed plugins and their skills."""
+    sections = []
+    if not PLUGINS_CACHE.exists():
+        return sections
+
+    for author_dir in sorted(PLUGINS_CACHE.iterdir()):
+        if not author_dir.is_dir():
+            continue
+        for plugin_dir in sorted(author_dir.iterdir()):
+            if not plugin_dir.is_dir():
+                continue
+
+            # Pick latest version
+            versions = [v for v in plugin_dir.iterdir() if v.is_dir()]
+            if not versions:
+                continue
+            latest = sorted(versions, key=lambda v: parse_version(v.name), reverse=True)[0]
+
+            # Peek at plugin name before full discovery
+            try:
+                _mf = latest / ".claude-plugin" / "plugin.json"
+                _pname = json.loads(_mf.read_text()).get("name", plugin_dir.name) if _mf.exists() else plugin_dir.name
+                if _pname in HIDDEN_PLUGINS:
+                    continue
+            except Exception:
+                pass
+
+            skills     = []
+            more_skills = []
+
+            # ── Format 1: .claude-plugin/plugin.json with x-believe.skills ──
+            try:
+                manifest = latest / ".claude-plugin" / "plugin.json"
+                if manifest.exists():
+                    data = json.loads(manifest.read_text())
+                    plugin_name = data.get("name", plugin_dir.name)
+                    for s in data.get("x-believe", {}).get("skills", []):
+                        if not s.get("user-invocable", False):
+                            continue
+                        enriched = enrich({
+                            "cmd":       f"{plugin_name}:{s['name']}",
+                            "label":     s["name"],
+                            "desc":      truncate_desc(s.get("description") or ""),
+                            "_arg_hint": s.get("argument-hint", ""),
+                        })
+                        if enriched:
+                            skills.append(enriched)
+            except Exception:
+                pass
+
+            # ── Format 2: skills/<name>/SKILL.md or .claude/skills/<name>/SKILL.md ──
+            if not skills:
+                try:
+                    for skills_dir in (latest / "skills", latest / ".claude" / "skills"):
+                        if not skills_dir.exists():
+                            continue
+                        manifest2 = latest / ".claude-plugin" / "plugin.json"
+                        if not manifest2.exists():
+                            manifest2 = latest / ".codex-plugin" / "plugin.json"
+                        plugin_name = plugin_dir.name
+                        if manifest2.exists():
+                            plugin_name = json.loads(manifest2.read_text()).get("name", plugin_dir.name)
+                        f, a = _skills_from_dir(skills_dir, plugin_name)
+                        skills.extend(f)
+                        more_skills.extend(a)
+                except Exception:
+                    pass
+
+            # ── Format 3: skill.json at root (single-skill plugins) ──
+            if not skills:
+                try:
+                    skill_json = latest / "skill.json"
+                    if skill_json.exists():
+                        data = json.loads(skill_json.read_text())
+                        plugin_name = data.get("name", plugin_dir.name)
+                        enriched = enrich({
+                            "cmd":       plugin_name,
+                            "label":     plugin_name,
+                            "desc":      truncate_desc(data.get("description", "")),
+                            "_arg_hint": "",
+                        })
+                        if enriched:
+                            skills.append(enriched)
+                except Exception:
+                    pass
+
+            if skills:
+                pname = skills[0]["cmd"].split(":")[0] if skills else plugin_dir.name
+                sec = {
+                    "name":    pname.upper(),
+                    "icon":    PLUGIN_ICONS.get(pname, "🔌"),
+                    "version": latest.name,
+                    "skills":  skills,
+                    "source":  "marketplace",
+                }
+                if more_skills and len(more_skills) > len(skills):
+                    sec["more_skills"] = more_skills
+                sections.append(sec)
+
+    return sections
+
+
+def discover_commands(folder, section_name, icon, source_key):
+    """Scan a *.md commands directory → one section."""
+    folder = Path(folder)
+    if not folder.exists():
+        return None
+    skills = []
+    for md_file in sorted(folder.glob("*.md")):
+        try:
+            cmd, desc = parse_command_md(md_file.read_text(), md_file.stem)
+            enriched = enrich({
+                "cmd":       cmd,
+                "label":     cmd,
+                "desc":      truncate_desc(desc),
+                "_arg_hint": "",
+            })
+            if enriched:
+                skills.append(enriched)
+        except Exception:
+            continue
+    if not skills:
+        return None
+    return {
+        "name":   section_name,
+        "icon":   icon,
+        "skills": skills,
+        "source": source_key,
+    }
+
+
+def discover_marketplace_repos():
+    """Scan ~/.claude/plugins/marketplaces/ for repo-style plugins with skills/ dirs.
+    Used for plugins like ECC that live as a full repo clone in the marketplaces dir
+    rather than being formally installed into the cache."""
+    sections = []
+    if not MARKETPLACES_DIR.exists():
+        return sections
+
+    # Track plugin names already covered by the cache scanner to avoid duplicates
+    cached_names = set()
+    if PLUGINS_CACHE.exists():
+        for author_dir in PLUGINS_CACHE.iterdir():
+            if author_dir.is_dir():
+                for p in author_dir.iterdir():
+                    cached_names.add(p.name)
+
+    for repo_dir in sorted(MARKETPLACES_DIR.iterdir()):
+        if not repo_dir.is_dir():
+            continue
+        if repo_dir.name in cached_names:
+            continue
+
+        # Resolve plugin name from manifest
+        plugin_name = repo_dir.name
+        for mf in (repo_dir / ".claude-plugin" / "plugin.json", repo_dir / ".codex-plugin" / "plugin.json"):
+            if mf.exists():
+                try:
+                    plugin_name = json.loads(mf.read_text()).get("name", repo_dir.name)
+                except Exception:
+                    pass
+                break
+
+        if plugin_name in HIDDEN_PLUGINS:
+            continue
+
+        skills, more_skills = [], []
+        for skills_subdir in (repo_dir / "skills", repo_dir / ".claude" / "skills"):
+            if not skills_subdir.exists():
+                continue
+            f, a = _skills_from_dir(skills_subdir, plugin_name)
+            skills.extend(f)
+            more_skills.extend(a)
+
+        if not skills:
+            continue
+
+        version_str = ""
+        try:
+            version_str = (repo_dir / "VERSION").read_text().strip()
+        except Exception:
+            pass
+
+        sec = {
+            "name":    plugin_name.upper(),
+            "icon":    PLUGIN_ICONS.get(plugin_name, "🔌"),
+            "version": version_str,
+            "skills":  skills,
+            "source":  "marketplace-repo",
+        }
+        if more_skills and len(more_skills) > len(skills):
+            sec["more_skills"] = more_skills
+        sections.append(sec)
+
+    return sections
+
+
+def build_categories():
+    """Build full category list from all sources."""
+    cats = []
+
+    # Installed marketplace plugins (cache)
+    for section in discover_marketplace():
+        cats.append(section)
+
+    # Marketplace repo clones (e.g. ECC — installed via /plugin marketplace add)
+    for section in discover_marketplace_repos():
+        cats.append(section)
+
+    # Local commands (~/.claude/commands/)
+    local = discover_commands(LOCAL_COMMANDS, "LOCAL", "🏠", "local")
+
+    # Local skills (~/.claude/skills/<name>/SKILL.md) — merged into the same LOCAL section
+    local_skill_entries = _local_skills_from_dir(LOCAL_SKILLS)
+    if local_skill_entries:
+        if local:
+            local["skills"] = sorted(local["skills"] + local_skill_entries, key=lambda s: s["cmd"].lower())
+        else:
+            local = {"name": "LOCAL", "icon": "🏠", "skills": local_skill_entries, "source": "local"}
+
+    if local:
+        cats.append(local)
+
+    return cats
+
+
+# ─── Repo detection ───────────────────────────────────────────────────────────
+
+def detect_repo():
+    try:
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, cwd=os.getcwd()
+        ).stdout.strip()
+        if not root:
+            return None
+        branch = subprocess.run(
+            ["git", "branch", "--show-current"],
+            capture_output=True, text=True, cwd=root
+        ).stdout.strip()
+        return {"name": Path(root).name, "root": root, "branch": branch}
+    except Exception:
+        return None
+
+
+def repo_block(repo):
+    if not repo:
+        return ""
+    return f"---\nRepo: {repo['name']}\nBranch: {repo['branch']}\nRoot: {repo['root']}"
+
+
+# ─── Launch ───────────────────────────────────────────────────────────────────
+
+def get_editor_content(prompt_text):
+    editor = os.environ.get("EDITOR", "nano")
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+        f.write(f"# {prompt_text}\n# (delete this line — paste your content below)\n\n")
+        fname = f.name
+    try:
+        subprocess.call([editor, fname])
+        lines = [l for l in Path(fname).read_text().splitlines() if not l.startswith("#")]
+        return "\n".join(lines).strip()
+    finally:
+        os.unlink(fname)
+
+
+def build_message(skill, user_context, repo):
+    ctx_type = (skill.get("context") or {}).get("type")
+    if user_context and ctx_type == "single":
+        parts = [f"/{skill['cmd']} {user_context}"]
+    else:
+        parts = [f"/{skill['cmd']}"]
+        if user_context:
+            parts.append(f"\n\n{user_context}")
+    rb = repo_block(repo)
+    if rb:
+        parts.append(f"\n\n{rb}")
+    return "".join(parts)
+
+
+def launch(skill, user_context="", repo=None):
+    msg = build_message(skill, user_context, repo)
+    repo_info = f"  {repo['name']} [{repo['branch']}]" if repo else ""
+    print(f"\n  ▸ /{skill['cmd']}{repo_info}\n")
+    os.execvp("claude", ["claude", msg])
+
+
+# ─── Color constants ──────────────────────────────────────────────────────────
+
+CYAN    = 1
+YELLOW  = 2
+GREEN   = 3
+DIM     = 4
+SEL_BG  = 5
+BORDER  = 6
+MAGENTA = 7
+WHITE   = 8
+RED     = 9
+
+
+def init_colors():
+    curses.use_default_colors()
+    curses.init_pair(CYAN,    curses.COLOR_CYAN,    -1)
+    curses.init_pair(YELLOW,  curses.COLOR_YELLOW,  -1)
+    curses.init_pair(GREEN,   curses.COLOR_GREEN,   -1)
+    curses.init_pair(DIM,     246,                  -1)
+    curses.init_pair(SEL_BG,  curses.COLOR_BLACK,   curses.COLOR_CYAN)
+    curses.init_pair(BORDER,  curses.COLOR_CYAN,    -1)
+    curses.init_pair(MAGENTA, curses.COLOR_MAGENTA, -1)
+    curses.init_pair(WHITE,   curses.COLOR_WHITE,   -1)
+    curses.init_pair(RED,     curses.COLOR_RED,     -1)
+
+
+# ─── Context input screen ─────────────────────────────────────────────────────
+
+def context_screen(stdscr, skill, repo):
+    ctx      = skill["context"]
+    optional = ctx.get("optional", False)
+    prompt   = ctx["prompt"]
+    text     = ""
+    pr       = 11 if repo else 8  # safe default; updated each draw iteration
+    curses.curs_set(1)
+
+    while True:
+        key = -1
+        try:
+            stdscr.erase()
+            H, W = stdscr.getmaxyx()
+            BW, BX = min(W, 96), (W - min(W, 96)) // 2
+
+            try:
+                title = "  ◀ CLAUDE SDET ▶  "
+                pad   = max(0, (BW - len(title)) // 2)
+                stdscr.addstr(0, BX, " " * BW,    curses.color_pair(SEL_BG) | curses.A_BOLD)
+                stdscr.addstr(0, BX + pad, title, curses.color_pair(SEL_BG) | curses.A_BOLD)
+                stdscr.addstr(1, BX, "─" * BW,    curses.color_pair(BORDER))
+
+                stdscr.addstr(3, BX, f"  ✓ {skill['label']}"[:BW], curses.color_pair(GREEN) | curses.A_BOLD)
+                stdscr.addstr(4, BX, f"    {skill['desc']}"[:BW],   curses.color_pair(DIM))
+                stdscr.addstr(6, BX, "─" * BW, curses.color_pair(BORDER))
+
+                pr = 8
+                if repo:
+                    stdscr.addstr(8, BX, f"  📁 {repo['name']}   {repo['branch']}"[:BW], curses.color_pair(CYAN))
+                    stdscr.addstr(9, BX, "─" * BW, curses.color_pair(BORDER))
+                    pr = 11
+
+                opt = "  (optional — Enter to skip)" if optional else ""
+                stdscr.addstr(pr, BX, f"  {prompt}{opt}"[:BW], curses.color_pair(YELLOW))
+
+                ir = pr + 2
+                WRAP_W    = max(20, min(BW, 100))
+                full_inp  = f"  › {text}█"
+                cont_pfx  = "    "
+                inp_lines = []
+                chunk = full_inp
+                while len(chunk) > WRAP_W:
+                    inp_lines.append(chunk[:WRAP_W])
+                    chunk = cont_pfx + chunk[WRAP_W:]
+                inp_lines.append(chunk)
+                avail   = max(1, H - 2 - ir)
+                visible = inp_lines[-avail:]
+                for k in range(avail):
+                    try:
+                        stdscr.addstr(ir + k, BX, " " * BW, curses.color_pair(SEL_BG))
+                    except curses.error:
+                        break
+                for k, il in enumerate(visible):
+                    try:
+                        stdscr.addstr(ir + k, BX, il, curses.color_pair(SEL_BG) | curses.A_BOLD)
+                    except curses.error:
+                        break
+
+                stdscr.addstr(H - 2, BX, "─" * BW, curses.color_pair(BORDER))
+                stdscr.addstr(H - 1, BX, "  Enter confirm   Esc back"[:BW], curses.color_pair(DIM))
+            except curses.error:
+                pass
+
+            stdscr.refresh()
+            key = stdscr.getch()
+
+        except Exception:
+            with open("/tmp/claude-sdet-error.log", "a") as _f:
+                _f.write("\n" + "=" * 60 + "\n")
+                traceback.print_exc(file=_f)
+            break
+
+        if key in (curses.KEY_ENTER, 10, 13):
+            if not text and not optional:
+                try:
+                    stdscr.addstr(pr, BX, f"  ⚠  Required — {prompt}"[:BW], curses.color_pair(RED))
+                    stdscr.refresh()
+                    curses.napms(700)
+                except curses.error:
+                    pass
+                continue
+            curses.curs_set(0)
+            return text
+        elif key == 27:
+            curses.curs_set(0)
+            return None
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            text = text[:-1]
+        elif 32 <= key <= 126:
+            text += chr(key)
+
+
+# ─── Selector TUI ─────────────────────────────────────────────────────────────
+
+def build_drill_rows(section, search):
+    """Rows for the drill-down view — shows all skills in the section (more_skills)."""
+    rows = [("cat", section)]
+    skills = section["more_skills"]
+    if search:
+        q = search.lower()
+        skills = [s for s in skills if q in s["label"].lower() or q in s["desc"].lower() or q in s["cmd"].lower()]
+    for s in skills:
+        rows.append(("skill", s))
+    return rows
+
+
+def build_display_rows(categories, search):
+    rows = []
+    skills = [s for cat in categories for s in cat["skills"]]
+    if search:
+        q = search.lower()
+        for s in skills:
+            if q in s["label"].lower() or q in s["desc"].lower() or q in s["cmd"].lower():
+                rows.append(("skill", s))
+    else:
+        for cat in categories:
+            rows.append(("cat", cat))
+            for s in cat["skills"]:
+                rows.append(("skill", s))
+            if cat.get("more_skills") and len(cat["more_skills"]) > len(cat["skills"]):
+                rows.append(("more", cat))
+            rows.append(("sep", None))
+    return rows
+
+
+def selectable_indices(rows):
+    return [i for i, (t, _) in enumerate(rows) if t in ("skill", "more")]
+
+
+def selector_tui(stdscr, categories, repo):
+    curses.curs_set(0)
+    try:
+        init_colors()
+    except Exception:
+        pass
+
+    search        = ""
+    cursor        = 0
+    row_off       = 0
+    drill_section = None
+
+    while True:
+        stdscr.erase()
+        H, W = stdscr.getmaxyx()
+        BW, BX = min(W, 96), (W - min(W, 96)) // 2
+
+        rows  = build_drill_rows(drill_section, search) if drill_section else build_display_rows(categories, search)
+        sidxs = selectable_indices(rows)
+
+        if not sidxs:
+            cursor = 0
+        else:
+            cursor = max(0, min(cursor, len(sidxs) - 1))
+
+        FOOTER_H   = 3
+        body_start = 3 if repo else 2
+
+        BODY_H = max(1, H - body_start - FOOTER_H)
+
+        if sidxs:
+            sel_row = sidxs[cursor]
+            if sel_row < row_off:
+                row_off = sel_row
+            if sel_row >= row_off + BODY_H:
+                row_off = sel_row - BODY_H + 1
+
+        # ── Header ─────────────────────────────────────────────────
+        try:
+            title = f"  ◀ {drill_section['icon']} {drill_section['name']} ▶  " if drill_section else "  ◀ CLAUDE SDET ▶  "
+            pad   = max(0, (BW - len(title)) // 2)
+            stdscr.addstr(0, BX, " " * BW,    curses.color_pair(SEL_BG) | curses.A_BOLD)
+            stdscr.addstr(0, BX + pad, title, curses.color_pair(SEL_BG) | curses.A_BOLD)
+            if repo:
+                stdscr.addstr(1, BX, f"  📁 {repo['name']}   {repo['branch']}"[:BW], curses.color_pair(CYAN))
+                stdscr.addstr(2, BX, "─" * BW, curses.color_pair(BORDER))
+            else:
+                stdscr.addstr(1, BX, "─" * BW, curses.color_pair(BORDER))
+        except curses.error:
+            pass
+
+        # ── Body ───────────────────────────────────────────────────
+        display_row = body_start
+
+        for ri, (rtype, rdata) in enumerate(rows):
+            if ri < row_off:
+                continue
+            if display_row >= body_start + BODY_H:
+                break
+            try:
+                if rtype == "cat":
+                    ver  = f"  v{rdata['version']}" if rdata.get("version") else ""
+                    line = f"  {rdata['icon']}  {rdata['name']}{ver}"
+                    stdscr.addstr(display_row, BX, line[:BW], curses.color_pair(YELLOW) | curses.A_BOLD)
+                elif rtype == "skill":
+                    is_sel   = bool(sidxs and sidxs[cursor] == ri)
+                    has_ctx  = rdata["context"] is not None
+                    ctx_icon = " ✎" if has_ctx else "  "
+                    label    = rdata["label"]
+                    desc     = rdata["desc"]
+
+                    if is_sel:
+                        line = f"  ▸ {label:<22}{ctx_icon} {desc}"
+                        stdscr.addstr(display_row, BX, line[:BW], curses.color_pair(SEL_BG) | curses.A_BOLD)
+                    else:
+                        prefix = "    "
+                        lw     = 22
+                        dp     = f" {desc}"[:BW - len(prefix) - lw - len(ctx_icon) - 1]
+                        stdscr.addstr(display_row, BX,                      prefix,   curses.color_pair(DIM))
+                        stdscr.addstr(display_row, BX + len(prefix),        f"{label:<{lw}}", curses.color_pair(GREEN))
+                        stdscr.addstr(display_row, BX + len(prefix) + lw,   ctx_icon, curses.color_pair(MAGENTA))
+                        stdscr.addstr(display_row, BX + len(prefix) + lw + len(ctx_icon), dp, curses.color_pair(DIM))
+                elif rtype == "more":
+                    is_sel = bool(sidxs and sidxs[cursor] == ri)
+                    hidden = len(rdata["more_skills"]) - len(rdata["skills"])
+                    line   = f"    ···  {rdata['icon']}  {hidden} more  ›"
+                    clr = curses.color_pair(SEL_BG) | curses.A_BOLD if is_sel else curses.color_pair(DIM)
+                    stdscr.addstr(display_row, BX, line[:BW], clr)
+            except curses.error:
+                pass
+            display_row += 1
+
+        # ── Footer ─────────────────────────────────────────────────
+        try:
+            stdscr.addstr(H - 3, BX, "─" * BW, curses.color_pair(BORDER))
+            srch = f"  🔍  {search}█" if search else "  🔍  type to filter..."
+            stdscr.addstr(H - 2, BX, srch[:BW], curses.color_pair(MAGENTA))
+            cnt  = f"({len(sidxs)} matches)" if search else f"({len(sidxs)} skills)"
+            if drill_section:
+                hint = f"  ↑↓ navigate  Enter select  Esc ← back    {cnt}   ✎ = needs input"
+            else:
+                hint = f"  ↑↓ navigate  Enter select  Esc clear  q quit    {cnt}   ✎ = needs input"
+            stdscr.addstr(H - 1, BX, hint[:BW], curses.color_pair(DIM))
+        except curses.error:
+            pass
+
+        stdscr.refresh()
+
+        # ── Input ──────────────────────────────────────────────────
+        key = stdscr.getch()
+
+        if key == ord("q") and not search and not drill_section:
+            return None, None
+        elif key == curses.KEY_UP:
+            if cursor > 0:
+                cursor -= 1
+        elif key == curses.KEY_DOWN:
+            if sidxs and cursor < len(sidxs) - 1:
+                cursor += 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            if not sidxs:
+                continue
+            rtype, rdata = rows[sidxs[cursor]]
+            if rtype == "more":
+                drill_section = rdata
+                search = ""; cursor = 0; row_off = 0
+                continue
+            skill = rdata
+            if skill.get("context") and skill["context"]["type"] == "editor":
+                return skill, "__editor__"
+            if skill.get("context") and skill["context"]["type"] == "single":
+                result = context_screen(stdscr, skill, repo)
+                if result == "__quit__":
+                    return None, None
+                if result is None:
+                    continue
+                return skill, result
+            return skill, ""
+        elif key == 27:
+            if drill_section:
+                drill_section = None
+            search = ""; cursor = 0; row_off = 0
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            if search:
+                search = search[:-1]
+            elif drill_section:
+                drill_section = None
+            cursor = 0; row_off = 0
+        elif 32 <= key <= 126:
+            search += chr(key); cursor = 0; row_off = 0
+
+
+# ─── Fallback selector ────────────────────────────────────────────────────────
+
+def fallback_selector(categories, repo):
+    skills = [s for cat in categories for s in cat["skills"]]
+    print("\n  CLAUDE SDET")
+    if repo:
+        print(f"  📁 {repo['name']} [{repo['branch']}]")
+    print()
+    for i, s in enumerate(skills, 1):
+        m = " ✎" if s["context"] else ""
+        print(f"  {i:>3}. {s['label']:<24}{m} {s['desc']}")
+    print()
+    try:
+        choice = input(f"  Select [1-{len(skills)}] or q: ").strip()
+        if choice.lower() == "q":
+            return None, None
+        idx   = int(choice) - 1
+        skill = skills[idx]
+        ctx   = ""
+        if skill.get("context"):
+            c = skill["context"]
+            if c["type"] == "single":
+                ctx = input(f"  {c['prompt']}: ").strip()
+            elif c["type"] == "editor":
+                ctx = get_editor_content(c["prompt"])
+        return skill, ctx
+    except Exception:
+        return None, None
+
+
+# ─── Entry point ──────────────────────────────────────────────────────────────
+
+def main():
+    repo       = detect_repo()
+    categories = build_categories()
+    all_skills = [s for cat in categories for s in cat["skills"]]
+
+    # --list
+    if len(sys.argv) > 1 and sys.argv[1] in ("--list", "-l"):
+        print()
+        if repo:
+            print(f"  📁 {repo['name']} [{repo['branch']}]\n")
+        for cat in categories:
+            ver = f"  v{cat['version']}" if cat.get("version") else ""
+            print(f"  {cat['icon']}  {cat['name']}{ver}  [{cat.get('source','')}]")
+            for s in cat["skills"]:
+                m = " ✎" if s["context"] else ""
+                print(f"     {s['label']:<24}{m} {s['desc']}")
+        print()
+        return
+
+    # Direct launch
+    if len(sys.argv) > 1:
+        arg   = sys.argv[1]
+        skill = next((s for s in all_skills if s["label"] == arg or s["cmd"] == arg), None)
+        if not skill:
+            print(f"\n  Unknown skill: {arg}")
+            print("  Run  claude-sdet --list  to see available skills.\n")
+            sys.exit(1)
+        ctx = ""
+        if skill.get("context"):
+            c = skill["context"]
+            if c["type"] == "single" and len(sys.argv) > 2:
+                ctx = " ".join(sys.argv[2:])
+            elif c["type"] == "editor":
+                ctx = get_editor_content(c["prompt"])
+        launch(skill, ctx, repo)
+
+    # Interactive TUI
+    skill, user_ctx = None, ""
+    try:
+        skill, user_ctx = curses.wrapper(selector_tui, categories, repo)
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except Exception:
+        with open("/tmp/claude-sdet-error.log", "a") as _f:
+            _f.write("\n" + "=" * 60 + "\n")
+            traceback.print_exc(file=_f)
+        skill, user_ctx = fallback_selector(categories, repo)
+
+    if not skill:
+        print()
+        sys.exit(0)
+
+    if user_ctx == "__editor__":
+        user_ctx = get_editor_content(skill["context"]["prompt"])
+
+    launch(skill, user_ctx, repo)
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    with open("/tmp/claude-sdet-error.log", "a") as f:
+        f.write("\n" + "=" * 60 + "\n[unhandled]\n")
+        traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+sys.excepthook = _excepthook
+
+
+if __name__ == "__main__":
+    main()
